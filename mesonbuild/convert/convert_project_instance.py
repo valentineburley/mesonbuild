@@ -7,7 +7,6 @@ import typing as T
 from pathlib import Path
 import os
 import sys
-from collections import defaultdict
 
 from mesonbuild import build, mlog
 from mesonbuild.mesonlib import File
@@ -47,7 +46,6 @@ class ConvertProjectInstance:
         self.build_dir: str = ''
 
         self.shared_filegroups: T.Dict[str, ConvertInstanceFileGroup] = {}
-        self.filegroup_variants: T.Dict[str, T.List[str]] = defaultdict(list)
         self.shared_include_dirs: T.Dict[str, ConvertInstanceIncludeDirectory] = {}
         self.python_binaries: T.Dict[ConvertId, ConvertInstancePythonBinary] = {}
 
@@ -170,20 +168,16 @@ class ConvertProjectInstance:
 
     def determine_filegroup(self, file: File,
                             target_name: T.Optional[str] = None) -> T.Tuple[str, str]:  # fmt: skip
-        assigned_name = self.interpreter_info.lookup_assignment(file)
+        assignment = self.interpreter_info.lookup_full_assignment(file)
+        assigned_name, assignment_subdir = assignment if assignment else (None, '')
         subdir = self.normalize_file_path(file.fname, file.subdir)
-        fg_variant_key = filegroup_name(file.fname, assigned_name, target_name)
-
-        if subdir not in self.filegroup_variants[fg_variant_key]:
-            self.filegroup_variants[fg_variant_key].append(subdir)
-
-        fg_name = fg_variant_key
-        for index, variant_subdir in enumerate(self.filegroup_variants[fg_variant_key]):
-            if subdir == variant_subdir and index != 0:
-                fg_name += f'_{index}'
-                break
-
+        fg_name = filegroup_name(file.fname, assigned_name, target_name, subdir, assignment_subdir)
         fg_name = sanitize_target_name(fg_name, self.project_config)
+
+        if fg_name in self.shared_filegroups and self.shared_filegroups[fg_name].subdir != subdir:
+            fg_name = sanitize_target_name(
+                f'{fg_name}_{subdir.replace("/", "_")}', self.project_config
+            )
 
         if fg_name not in self.shared_filegroups:
             self.shared_filegroups[fg_name] = ConvertInstanceFileGroup(fg_name, subdir)

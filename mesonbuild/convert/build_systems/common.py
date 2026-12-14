@@ -5,6 +5,7 @@
 from __future__ import annotations
 import typing as T
 from bisect import insort
+from collections import defaultdict
 
 from mesonbuild.mesonlib import MachineChoice, MesonException
 from mesonbuild.convert.common_defs import SelectInstance
@@ -28,6 +29,7 @@ from mesonbuild.convert.instance.convert_instance_build_target import (
 )
 
 from mesonbuild.convert.build_systems.target import (
+    ConvertAttr,
     ConvertExecutable,
     ConvertTargetType,
     ConvertTarget,
@@ -195,6 +197,10 @@ class ConvertStateTracker:
         self.project_dir: str = ''
         self.backend = backend
         self.targets = ConvertTree()
+        self.filegroup_configs: T.Dict[
+            str,
+            T.List[T.Tuple[HermeticPlatformInstance, T.Set[SelectInstance], ConvertInstanceFileGroup]],
+        ] = defaultdict(list)
 
     def set_current_config(self, platform_info: HermeticPlatformInstance,
                            custom_select_instances: T.Set[SelectInstance]) -> None:  # fmt: skip
@@ -238,12 +244,12 @@ class ConvertStateTracker:
         self.backend.add_include_dir_config(target, inc, platform, custom_selects)
 
     def add_file_group(self, grp: ConvertInstanceFileGroup) -> None:
-        if grp.name not in self.targets:
-            self.targets[grp.name] = ConvertFileGroup(grp.name, grp.subdir)
         platform, custom_selects = self.get_current_config()
-        target = T.cast(ConvertFileGroup, self.targets[grp.name])
-        target.platforms.add(platform)
-        self.backend.add_file_group_config(target, grp, platform, custom_selects)
+        name = grp.name
+        existing = self.filegroup_configs.get(name)
+        if existing and existing[0][2].subdir != grp.subdir:
+            name = f'{grp.name}_{grp.subdir.replace("/", "_")}'
+        self.filegroup_configs[name].append((platform, custom_selects, grp))
 
     def add_custom_target(self, custom_target: ConvertInstanceCustomTarget) -> None:
         self.backend.add_custom_target(self, custom_target)
@@ -288,7 +294,66 @@ class ConvertStateTracker:
 
         self._add_build_target_config(T.cast(ConvertExecutable, self.targets[exe.name]), exe)
 
+    def _finalize_filegroups(self) -> None:
+        for fg_name, entries in self.filegroup_configs.items():
+            subdir = entries[0][2].subdir
+            all_src_sets = [e[2].srcs for e in entries]
+            common_srcs = set.intersection(*all_src_sets)
+
+            if all(s == common_srcs for s in all_src_sets):
+                target = ConvertFileGroup(fg_name, subdir)
+                self.targets[fg_name] = target
+                for platform, custom_selects, grp in entries:
+                    target.platforms.add(platform)
+                    self.backend.add_file_group_config(target, grp, platform, custom_selects)
+                continue
+
+            if common_srcs:
+                target = ConvertFileGroup(fg_name, subdir)
+                self.targets[fg_name] = target
+                common_grp = ConvertInstanceFileGroup(fg_name, subdir)
+                common_grp.srcs = set(common_srcs)
+                for platform, custom_selects, _ in entries:
+                    target.platforms.add(platform)
+                    self.backend.add_file_group_config(target, common_grp, platform, custom_selects)
+
+            extra_files = sorted(set.union(*all_src_sets) - common_srcs)
+            # Group extra files that share the exact same set of config indices.
+            by_config_mask: T.Dict[T.Tuple[int, ...], T.List[str]] = defaultdict(list)
+            for fname in extra_files:
+                mask = tuple(i for i, (_, _, grp) in enumerate(entries) if fname in grp.srcs)
+                by_config_mask[mask].append(fname)
+
+            for idx, (mask, fnames) in enumerate(by_config_mask.items(), start=1):
+                sub_name = f'{fg_name}_{idx}' if common_srcs or idx > 1 else fg_name
+                sub_target = ConvertFileGroup(sub_name, subdir)
+                self.targets[sub_name] = sub_target
+                sub_grp = ConvertInstanceFileGroup(sub_name, subdir)
+                sub_grp.srcs = set(fnames)
+                sub_labels = []
+                for entry_idx in mask:
+                    platform, custom_selects, _ = entries[entry_idx]
+                    sub_target.platforms.add(platform)
+                    self.backend.add_file_group_config(
+                        sub_target, sub_grp, platform, custom_selects
+                    )
+                    sub_labels.append(self.backend.get_label(platform, custom_selects))
+
+                if sub_name != fg_name:
+                    for consumer in self.targets.values():
+                        srcs_node = consumer.attribute_nodes.get(ConvertAttr.SRCS)
+                        if not srcs_node:
+                            continue
+                        for old_ref, new_ref in (
+                            (f':{fg_name}', f':{sub_name}'),
+                            (f'//{subdir}:{fg_name}', f'//{subdir}:{sub_name}'),
+                        ):
+                            if old_ref in srcs_node.common_values or old_ref in srcs_node.grouped_select_instances:  # fmt: skip
+                                for lbl in sub_labels:
+                                    srcs_node.add_conditional_values(lbl, [new_ref])
+
     def finish(self) -> None:
+        self._finalize_filegroups()
         self.backend.finish(self)
 
         all_os_selects: T.Set[SelectInstance] = set()

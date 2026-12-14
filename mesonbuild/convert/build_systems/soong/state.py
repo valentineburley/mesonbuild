@@ -236,20 +236,7 @@ class SoongBackend(ConvertBackend):
     def add_file_group_config(self, target: ConvertFileGroup, instance: ConvertInstanceFileGroup,
                               platform: HermeticPlatformInstance,
                               custom_instances: T.Set[SelectInstance]) -> None:  # fmt: skip
-        # Soong doesn't support arch + OS mutators on filegroups
-        # Soong team seems open to adding it, but who has the time?
-        label = custom_instances
-
-        # As a consequence of the above issue, we can't effectively fix the case where
-        # the subdirectories of a filegroup instance vary. This can be solved in various
-        # ways. However, things work without it, so just note the issue.
-        if instance.subdir != target.subdir:
-            mlog.warning(f'Filegroup {target.name} differed across configs: dropping some files.')
-            return
-
-        target.get_attribute_node(ConvertAttr.SRCS).add_conditional_values(
-            label, list(instance.srcs)
-        )
+        target.get_attribute_node(ConvertAttr.SRCS).add_common_values(list(instance.srcs))
 
     def _get_custom_target_cmd(self,
                                convert_instance_cmds: T.List[ConvertCustomTargetCmdPart],

@@ -120,10 +120,7 @@ class BazelBackend(ConvertBackend):
     def add_file_group_config(self, target: ConvertFileGroup, instance: ConvertInstanceFileGroup,
                               platform: HermeticPlatformInstance,
                               custom_instances: T.Set[SelectInstance]) -> None:  # fmt: skip
-        label = self.get_label(platform, custom_instances)
-        target.get_attribute_node(ConvertAttr.SRCS).add_conditional_values(
-            label, list(instance.srcs)
-        )
+        target.get_attribute_node(ConvertAttr.SRCS).add_common_values(list(instance.srcs))
 
     def _get_custom_target_cmd(self, convert_instance_cmds: T.List[ConvertCustomTargetCmdPart],
                                ct: ConvertInstanceCustomTarget) -> str:  # fmt: skip

@@ -39,8 +39,12 @@ def python_binary_name(name: str, project_config: ConvertProjectConfig) -> str:
 
 
 def filegroup_name(fname: str, assigned_name: T.Optional[str],
-                   target_name: T.Optional[str]) -> str:  # fmt: skip
+                   target_name: T.Optional[str],
+                   file_subdir: str = '',
+                   assignment_subdir: str = '') -> str:  # fmt: skip
     if assigned_name:
+        if file_subdir and assignment_subdir and file_subdir != assignment_subdir:
+            return f'{assigned_name}_{file_subdir.replace("/", "_")}'
         return assigned_name
     if target_name:
         return target_name + '_fg'
