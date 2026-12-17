@@ -2,6 +2,7 @@
 # Copyright 2026 The Meson development team
 
 import os
+import re
 import subprocess
 import sys
 import unittest
@@ -80,3 +81,52 @@ class ConvertTests(BasePlatformTests):
 
             self.assertEqual(p.returncode, 0)
             self._compare_directories(test_dir, Path(output_dir), 'BUILD.bazel')
+
+    def _run_convert(self, config_name: str, output_dir: str) -> None:
+        command = self.meson_command + [
+            'convert',
+            'test',
+            config_name,
+            '--project-dir',
+            str(self.test_dir),
+            '--output-dir',
+            output_dir,
+        ]
+        p = subprocess.run(command, capture_output=True, encoding='utf-8', text=True)
+        self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+
+    def test_multiconfig_soong_conversion(self):
+        with tempfile.TemporaryDirectory() as output_dir:
+            self._run_convert('multiconfig_soong', output_dir)
+            out = Path(output_dir)
+
+            drv_a_bp = (out / 'subdir6' / 'drv_a' / 'Android.bp').read_text(encoding='utf-8')
+            drv_b_bp = (out / 'subdir6' / 'drv_b' / 'Android.bp').read_text(encoding='utf-8')
+            self.assertIn('name: "configs_subdir6_drv_a"', drv_a_bp)
+            self.assertIn('"a.conf"', drv_a_bp)
+            self.assertNotIn('select(', drv_a_bp)
+            self.assertIn('name: "configs_subdir6_drv_b"', drv_b_bp)
+            self.assertIn('"b.conf"', drv_b_bp)
+            self.assertNotIn('select(', drv_b_bp)
+
+            gen_bp = (out / 'subdir6' / 'gen' / 'Android.bp').read_text(encoding='utf-8')
+            self.assertIn('cc_genrule {\n    name: "multiconfig_out.h"', gen_bp)
+            self.assertIn('":configs_subdir6_drv_a"', gen_bp)
+            self.assertIn('":configs_subdir6_drv_b"', gen_bp)
+            self.assertIn('srcs: [\n        "base.conf",\n    ] + select(', gen_bp)
+            cmd_start = gen_bp.index('cmd: select(')
+            cmd_text = ' '.join(re.findall(r'"([^"]*)"', gen_bp[cmd_start:]))
+            cmd_text = ' '.join(cmd_text.split())
+            self.assertIn('$(locations :configs_subdir6_drv_a)', cmd_text)
+            self.assertIn('$(locations :configs_subdir6_drv_b)', cmd_text)
+
+    def test_multiconfig_bazel_conversion(self):
+        with tempfile.TemporaryDirectory() as output_dir:
+            self._run_convert('multiconfig_bazel', output_dir)
+            out = Path(output_dir)
+            drv_a_bzl = (out / 'subdir6' / 'drv_a' / 'BUILD.bazel').read_text(encoding='utf-8')
+            drv_b_bzl = (out / 'subdir6' / 'drv_b' / 'BUILD.bazel').read_text(encoding='utf-8')
+            self.assertIn('name = "configs_subdir6_drv_a"', drv_a_bzl)
+            self.assertIn('"a.conf"', drv_a_bzl)
+            self.assertIn('name = "configs_subdir6_drv_b"', drv_b_bzl)
+            self.assertIn('"b.conf"', drv_b_bzl)

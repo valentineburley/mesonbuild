@@ -1,0 +1,32 @@
+# Copyright 2026 The Meson Development Team
+# SPDX-License-Identifier: Apache-2.0
+[project]
+project_name = 'basic_convert'
+build_system = 'bazel'
+
+[copyright]
+license_name = "test_license"
+licenses = ["Apache-2.0"]
+license_texts = ["LICENSE"]
+
+[[custom_variable]]
+namespace = "test"
+name = "drv"
+possible_values = ["a", "b", "none"]
+default_value = "none"
+
+[[config]]
+config_name = 'test_config'
+
+[config.platforms]
+host_platforms = ["android_arm64"]
+build_platforms = ["android_arm64"]
+
+[config.static_options]
+
+[config.variable_options]
+driver = [
+  { value = "a", select = "test:drv=a" },
+  { value = "b", select = "test:drv=b" },
+  { value = "none", select = "test:drv=none" },
+]
