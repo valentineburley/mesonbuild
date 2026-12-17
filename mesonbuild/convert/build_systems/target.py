@@ -307,6 +307,8 @@ class ConvertTarget:
                all_custom_defaults: T.Set[SelectInstance]) -> None:  # fmt: skip
         for node in self.attribute_nodes.values():
             node.consolidate_conditionals(all_select_instance_groups, all_custom_defaults)
+        if isinstance(self, ConvertCustomTarget) and self.cmd_node is not None:
+            self.cmd_node.consolidate_conditionals(all_select_instance_groups, all_custom_defaults)
 
     def __lt__(self, other: ConvertTarget) -> bool:
         if self.target_type is not other.target_type:
@@ -335,6 +337,7 @@ class ConvertCustomTarget(ConvertTarget):
                  arch_variant: bool = False):  # fmt: skip
         super().__init__(name, subdir)
         self.cmd: str = ''
+        self.cmd_node: T.Optional[ConvertAttrNode] = None
         self.instance = custom_target_instance
         self.target_type = (
             ConvertTargetType.CC_CUSTOM_TARGET if arch_variant else ConvertTargetType.CUSTOM_TARGET

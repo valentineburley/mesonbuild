@@ -30,6 +30,7 @@ from mesonbuild.convert.instance.convert_instance_utils import (
 from mesonbuild.convert.build_systems.common import ConvertBackend, ConvertStateTracker
 from mesonbuild.convert.build_systems.target import (
     ConvertAttr,
+    ConvertAttrNode,
     ConvertTarget,
     ConvertTargetType,
     ConvertFileGroup,
@@ -269,18 +270,25 @@ class SoongBackend(ConvertBackend):
             )
 
         target = T.cast(ConvertCustomTarget, state_tracker.targets[ct.name])
-        if target.instance != ct:
+        if (
+            target.instance.subdir != ct.subdir
+            or target.instance.tools != ct.tools
+            or target.instance.generated_outputs != ct.generated_outputs
+            or target.instance.arch_variant != ct.arch_variant
+            or target.instance.export_include_dirs != ct.export_include_dirs
+        ):
             state_tracker.targets.pop(ct.name)
             mlog.warning(f'Dropped custom target {ct.name} that differed across configs')
             return
 
-        platform, _ = state_tracker.get_current_config()
+        platform, custom_instances = state_tracker.get_current_config()
+        label = self.get_label(platform, custom_instances)
         target.platforms.add(platform)
 
         out = ct.get_outputs_by_type(GeneratedFilesType.HEADERS_AND_IMPL)
         target.get_attribute_node(ConvertAttr.OUT).add_common_values(out)
-        target.get_attribute_node(ConvertAttr.SRCS).add_common_values(
-            self._get_soong_gen_sources(ct.command_list_srcs + ct.depend_srcs)
+        target.get_attribute_node(ConvertAttr.SRCS).add_conditional_values(
+            label, self._get_soong_gen_sources(ct.command_list_srcs + ct.depend_srcs)
         )
 
         tool_targets: T.List[str] = [tool.name for tool in ct.tools]
@@ -289,7 +297,11 @@ class SoongBackend(ConvertBackend):
         target.get_attribute_node(ConvertAttr.INCLUDES).add_common_values(
             ct.export_include_dirs
         )
-        target.cmd = self._get_custom_target_cmd(ct.convert_instance_cmds, ct)
+        if target.cmd_node is None:
+            target.cmd_node = ConvertAttrNode(ConvertAttr.NAME, no_sort=False)
+        target.cmd_node.add_conditional_values(
+            label, [self._get_custom_target_cmd(ct.convert_instance_cmds, ct)]
+        )
 
     def add_rust_bindgen(self, state_tracker: ConvertStateTracker,
                          instance: ConvertInstanceRustBindgen) -> None:  # fmt: skip
@@ -521,6 +533,24 @@ class SoongBackend(ConvertBackend):
 
     def finish(self, state_tracker: ConvertStateTracker) -> None:
         for target in state_tracker.targets.values():
+            if isinstance(target, ConvertCustomTarget) and target.cmd_node is not None:
+                srcs_node = target.get_attribute_node(ConvertAttr.SRCS)
+                label_sets = {
+                    frozenset(frozenset(lbl) for lbl in labels)
+                    for labels in srcs_node.grouped_select_instances.values()
+                }
+                if len(label_sets) <= 1:
+                    srcs_node.add_common_values(sorted(srcs_node.grouped_select_instances.keys()))
+                    srcs_node.grouped_select_instances.clear()
+                    srcs_node.all_select_instances.clear()
+                else:
+                    target.target_type = ConvertTargetType.CC_CUSTOM_TARGET
+
+                if len(target.cmd_node.grouped_select_instances) == 1:
+                    target.cmd = next(iter(target.cmd_node.grouped_select_instances.keys()))
+                    target.cmd_node = None
+                else:
+                    target.target_type = ConvertTargetType.CC_CUSTOM_TARGET
             self._apply_soong_props(target)
             self._apply_multilib_block(target)
             if target.flags:

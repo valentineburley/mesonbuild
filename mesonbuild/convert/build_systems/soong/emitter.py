@@ -251,31 +251,71 @@ class SoongEmitterBackend(ConvertEmitterBackend):
             )
         return ''
 
+    def _wrap_soong_string(self, text: str, subsequent_indent: int) -> str:
+        wrapper = textwrap.TextWrapper(width=COMMON_MAX_LINE_LENGTH, break_on_hyphens=False)
+        lines = wrapper.wrap(text=text)
+        result = ''
+        for i, line in enumerate(lines):
+            if i == len(lines) - 1:
+                line = f'"{line}"'
+            else:
+                if not line.endswith(' '):
+                    line = line + ' '
+                line = f'"{line}" +'
+            if i > 0:
+                result += ' ' * subsequent_indent
+            result += line + ('\n' if i < len(lines) - 1 else '')
+        return result
+
     def emit_special_target_info(self, target: ConvertTarget) -> str:
         content_str = ''
         if isinstance(target, ConvertCustomTarget):
-            # This emits custom_target.cmd with across different lengths and concencatation
-            # between lines.
-            wrapper = textwrap.TextWrapper(width=COMMON_MAX_LINE_LENGTH, break_on_hyphens=False)
-            lines = wrapper.wrap(text=target.cmd)
-            content_str += COMMON_INDENT * ' ' + 'cmd: '
-            subsequent_indent = 2 * COMMON_INDENT
-
-            for i, line in enumerate(lines):
-                first_line = i == 0
-                last_line = i == len(lines) - 1
-
-                if last_line:
-                    line = f'"{line}",'
+            select_nodes = target.cmd_node.get_select_nodes() if target.cmd_node is not None else []
+            if select_nodes:
+                select_node = select_nodes[0]
+                if target.cmd_node is not None and target.cmd_node.common_values:
+                    default_cmd = next(iter(target.cmd_node.common_values))
                 else:
-                    if not line.endswith(' '):
-                        line = line + ' '
-                    line = f'"{line}" +'
+                    counts: T.Dict[str, int] = {}
+                    for _, vals in select_node.select_tuples:
+                        for v in vals:
+                            counts[v] = counts.get(v, 0) + 1
+                    default_cmd = max(counts, key=lambda k: counts[k]) if counts else ''
 
-                if not first_line:
-                    content_str += ' ' * subsequent_indent
-
-                content_str += line + '\n'
+                formatted_select_ids = [
+                    _format_select_id(sid) for sid in select_node.select_ids
+                ]
+                content_str += (
+                    COMMON_INDENT * ' '
+                    + 'cmd: select('
+                    + _emit_list_parens(formatted_select_ids)
+                    + ', {\n'
+                )
+                entry_indent = 2 * COMMON_INDENT
+                for select_values, attribute_values in select_node.select_tuples:
+                    if not attribute_values:
+                        cmd_val = default_cmd
+                    elif attribute_values[0] == default_cmd:
+                        continue
+                    else:
+                        cmd_val = attribute_values[0]
+                    formatted_values = [_format_select_value(sv) for sv in select_values]
+                    wrapped = self._wrap_soong_string(cmd_val, entry_indent + COMMON_INDENT)
+                    content_str += (
+                        ' ' * entry_indent
+                        + _emit_list_parens(formatted_values)
+                        + ': '
+                        + wrapped
+                        + ',\n'
+                    )
+                content_str += COMMON_INDENT * ' ' + '}),\n'
+            else:
+                content_str += (
+                    COMMON_INDENT * ' '
+                    + 'cmd: '
+                    + self._wrap_soong_string(target.cmd, 2 * COMMON_INDENT)
+                    + ',\n'
+                )
         content_str += _emit_target_block(target.soong_target_block)
         return content_str
 
