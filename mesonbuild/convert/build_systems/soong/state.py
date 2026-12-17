@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 import typing as T
-import copy
 import os
 
 from mesonbuild import mlog
@@ -53,7 +52,6 @@ from mesonbuild.convert.instance.convert_instance_custom_target import (
     ConvertInstanceCustomTarget,
     ConvertCustomTargetCmdPart,
     ConvertCustomTargetCmdPartType,
-    GeneratedOutput,
 )
 from mesonbuild.convert.build_systems.utils import (
     substitute_inputs_into_string,
@@ -80,29 +78,6 @@ def _get_soong_bindgen_wrapper(bindgen_id: ConvertId, wrapper_output: str) -> st
             f'Soong rust_bindgen static inline wrapper with extension {ext!r}'
         )
     return f':{bindgen_id.name}{{{ext}}}'
-
-
-def _custom_target_convert(custom_target: ConvertInstanceCustomTarget,
-                           custom_target_type: GeneratedFilesType) -> ConvertInstanceCustomTarget:  # fmt: skip
-    new_target = copy.deepcopy(custom_target)
-    new_target.custom_target_type = custom_target_type
-
-    if custom_target_type is GeneratedFilesType.HEADERS:
-        new_target.name = f'{custom_target.name}_headers'
-    elif custom_target_type is GeneratedFilesType.IMPL:
-        new_target.name = f'{custom_target.name}_impl'
-        new_target.export_include_dirs = []
-
-    current_outputs = custom_target.get_outputs_by_type(custom_target_type)
-    new_target.generated_outputs = [
-        GeneratedOutput(
-            f'$(location {o.output})' if o.output in current_outputs else f'$(genDir)/{o.output}',
-            o.file_type,
-        )
-        for o in custom_target.generated_outputs
-    ]
-
-    return new_target
 
 
 SOONG_APEX_TARGET_TYPES = frozenset(
@@ -140,20 +115,19 @@ class SoongBackend(ConvertBackend):
     """Soong backend for build system conversion."""
 
     def __init__(self, soong_props: SoongPropertiesSection) -> None:
-        self.converted_custom_targets: T.Dict[str, T.Tuple[str, str]] = {}
+        self.custom_target_impl_outputs: T.Dict[str, T.List[str]] = {}
         self.rust_multilib_targets: T.Set[str] = set()
         self.bindgen_static_inline_libs: T.Dict[str, str] = {}
         self.soong_props = soong_props
 
-    def _resolve_custom_target_header(self, header: ConvertId) -> str:
-        if header.name in self.converted_custom_targets:
-            return self.converted_custom_targets[header.name][0]
-        return header.name
-
-    def _resolve_custom_target_impl(self, source: ConvertId) -> ConvertId:
-        if not source.local and source.name in self.converted_custom_targets:
-            return ConvertId(self.converted_custom_targets[source.name][1], '')
-        return source
+    def _get_soong_gen_sources(self, convert_srcs: T.List[ConvertId]) -> T.List[str]:
+        res: T.List[str] = []
+        for src in convert_srcs:
+            if not src.local and src.name in self.custom_target_impl_outputs:
+                res.extend(f':{src.name}{{{o}}}' for o in self.custom_target_impl_outputs[src.name])
+            else:
+                res.append(src.name if src.local else f':{src.name}')
+        return res
 
     def get_os_info(self, platform: HermeticPlatformInstance,
                     choice: MachineChoice) -> SelectInstance:  # fmt: skip
@@ -242,9 +216,11 @@ class SoongBackend(ConvertBackend):
                                convert_instance_cmds: T.List[ConvertCustomTargetCmdPart],
                                ct: ConvertInstanceCustomTarget) -> str:  # fmt: skip
         final_cmd = []
-        soong_srcs = _get_soong_sources(ct.command_list_srcs)
-        substitution_inputs = [f'$(location {i})' for i in soong_srcs]
-        substitution_outputs = [o.output for o in ct.generated_outputs]
+        substitution_inputs = [
+            f'$(location {s.name})' if s.local else f'$(locations :{s.name})'
+            for s in ct.command_list_srcs
+        ]
+        substitution_outputs = [f'$(location {o.output})' for o in ct.generated_outputs]
 
         for i, cmd in enumerate(convert_instance_cmds):
             res = ''
@@ -279,55 +255,41 @@ class SoongBackend(ConvertBackend):
 
     def add_custom_target(self, state_tracker: ConvertStateTracker,
                           instance: ConvertInstanceCustomTarget) -> None:  # fmt: skip
-        modified_targets: T.List[ConvertInstanceCustomTarget] = []
         if instance.get_outputs_by_type(
             GeneratedFilesType.HEADERS
         ) and instance.get_outputs_by_type(GeneratedFilesType.IMPL):
-            # Soong can't generate headers and implementation files at the same time, so
-            # two separate genrules are required
-            modified_targets.append(_custom_target_convert(instance, GeneratedFilesType.HEADERS))
-            modified_targets.append(_custom_target_convert(instance, GeneratedFilesType.IMPL))
-            self.converted_custom_targets[instance.name] = (
-                modified_targets[0].name,
-                modified_targets[1].name,
-            )
-        else:
-            modified_targets.append(
-                _custom_target_convert(instance, GeneratedFilesType.HEADERS_AND_IMPL)
+            self.custom_target_impl_outputs[instance.name] = instance.get_outputs_by_type(
+                GeneratedFilesType.IMPL
             )
 
-        for ct in modified_targets:
-            if ct.name not in state_tracker.targets:
-                state_tracker.targets[ct.name] = ConvertCustomTarget(
-                    ct.name, ct.subdir, instance, arch_variant=ct.arch_variant
-                )
-
-            target = T.cast(ConvertCustomTarget, state_tracker.targets[ct.name])
-            if target.instance != instance:
-                state_tracker.targets.pop(ct.name)
-                mlog.warning(f'Dropped custom target {ct.name} that differed across configs')
-                return
-
-            platform, _ = state_tracker.get_current_config()
-            target.platforms.add(platform)
-
-            ct.command_list_srcs = [
-                self._resolve_custom_target_impl(s) for s in ct.command_list_srcs
-            ]
-
-            out = instance.get_outputs_by_type(ct.custom_target_type)
-            target.get_attribute_node(ConvertAttr.OUT).add_common_values(out)
-            target.get_attribute_node(ConvertAttr.SRCS).add_common_values(
-                _get_soong_sources(ct.command_list_srcs + ct.depend_srcs)
+        ct = instance
+        if ct.name not in state_tracker.targets:
+            state_tracker.targets[ct.name] = ConvertCustomTarget(
+                ct.name, ct.subdir, ct, arch_variant=ct.arch_variant
             )
 
-            tool_targets: T.List[str] = [tool.name for tool in ct.tools]
+        target = T.cast(ConvertCustomTarget, state_tracker.targets[ct.name])
+        if target.instance != ct:
+            state_tracker.targets.pop(ct.name)
+            mlog.warning(f'Dropped custom target {ct.name} that differed across configs')
+            return
 
-            target.get_attribute_node(ConvertAttr.TOOLS).add_common_values(tool_targets)
-            target.get_attribute_node(ConvertAttr.INCLUDES).add_common_values(
-                ct.export_include_dirs
-            )
-            target.cmd = self._get_custom_target_cmd(ct.convert_instance_cmds, ct)
+        platform, _ = state_tracker.get_current_config()
+        target.platforms.add(platform)
+
+        out = ct.get_outputs_by_type(GeneratedFilesType.HEADERS_AND_IMPL)
+        target.get_attribute_node(ConvertAttr.OUT).add_common_values(out)
+        target.get_attribute_node(ConvertAttr.SRCS).add_common_values(
+            self._get_soong_gen_sources(ct.command_list_srcs + ct.depend_srcs)
+        )
+
+        tool_targets: T.List[str] = [tool.name for tool in ct.tools]
+
+        target.get_attribute_node(ConvertAttr.TOOLS).add_common_values(tool_targets)
+        target.get_attribute_node(ConvertAttr.INCLUDES).add_common_values(
+            ct.export_include_dirs
+        )
+        target.cmd = self._get_custom_target_cmd(ct.convert_instance_cmds, ct)
 
     def add_rust_bindgen(self, state_tracker: ConvertStateTracker,
                          instance: ConvertInstanceRustBindgen) -> None:  # fmt: skip
@@ -354,9 +316,7 @@ class SoongBackend(ConvertBackend):
         target.get_attribute_node(ConvertAttr.SOONG_DEFAULTS, no_sort=True)
         header_libs = list(instance.include_dirs)
         resolved_gen_headers = [
-            self._resolve_custom_target_header(h)
-            for h in instance.generated_headers
-            if h.name in state_tracker.targets or h.name in self.converted_custom_targets
+            h.name for h in instance.generated_headers if h.name in state_tracker.targets
         ]
         if resolved_gen_headers:
             # Soong's rust_bindgen does not support generated_headers directly; wrap them
@@ -423,12 +383,8 @@ class SoongBackend(ConvertBackend):
                 label, header_libs
             )
 
-            modified_gen_headers = [
-                self._resolve_custom_target_header(h) for h in instance.generated_headers
-            ]
-            modified_gen_sources = [
-                self._resolve_custom_target_impl(s) for s in instance.generated_sources
-            ]
+            modified_gen_headers = [h.name for h in instance.generated_headers]
+            modified_gen_sources = self._get_soong_gen_sources(instance.generated_sources)
             bindgen_srcs: T.List[str] = []
             for bindgen_id, wrapper_output in instance.bindgen_inline_wrappers:
                 self.bindgen_static_inline_libs[bindgen_id.name] = target.name
@@ -461,7 +417,8 @@ class SoongBackend(ConvertBackend):
             )
             target.get_attribute_node(ConvertAttr.SRCS).add_conditional_values(
                 label,
-                _get_soong_sources(instance.srcs + modified_gen_sources)
+                _get_soong_sources(instance.srcs)
+                + modified_gen_sources
                 + bindgen_srcs
                 + structured_srcs,
             )
